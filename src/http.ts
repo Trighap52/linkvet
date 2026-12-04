@@ -23,6 +23,7 @@ type LookupOptions = {
   headers: { accept: string };
   maxBytes?: number;
   redirect?: RequestInit["redirect"];
+  validate?: (json: Record<string, unknown>) => boolean;
 };
 
 // Only public RDAP and registry GETs opt into the disk cache.
@@ -31,8 +32,9 @@ export async function fetchCachedJson(
   deps: Deps,
   options: LookupOptions,
 ): Promise<Pick<LimitedResponse, "status" | "text">> {
+  const { validate, ...request } = options;
   const cacheOverride = deps.env[envVar("CACHE_DIR")];
-  if (cacheOverride === "") return fetchLimited(url, deps, options);
+  if (cacheOverride === "") return fetchLimited(url, deps, request);
   const xdg = deps.env.XDG_CACHE_HOME;
   const dir = cacheOverride ?? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"), PRODUCT_NAME);
   const maxBytes = options.maxBytes ?? MAX_BODY;
@@ -43,15 +45,15 @@ export async function fetchCachedJson(
   try {
     const entry = asRecord(parseJson(await readFile(path, "utf8")));
     const age = typeof entry?.savedAt === "number" ? deps.now().getTime() - entry.savedAt : NaN;
-    if (age >= 0 && age < LOOKUP_TTL_MS && typeof entry?.text === "string" && isJsonObject(entry.text)) {
+    if (age >= 0 && age < LOOKUP_TTL_MS && typeof entry?.text === "string" && isCacheableJson(entry.text, validate)) {
       return { status: 200, text: entry.text };
     }
   } catch {
     // Missing, unreadable, or corrupt entries fall back to the network.
   }
 
-  const response = await fetchLimited(url, deps, options);
-  if (response.status === 200 && response.bytes.byteLength < maxBytes && isJsonObject(response.text)) {
+  const response = await fetchLimited(url, deps, request);
+  if (response.status === 200 && response.bytes.byteLength < maxBytes && isCacheableJson(response.text, validate)) {
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
       await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -68,9 +70,10 @@ export async function fetchCachedJson(
   return response;
 }
 
-function isJsonObject(text: string): boolean {
+function isCacheableJson(text: string, validate: LookupOptions["validate"]): boolean {
   try {
-    return asRecord(parseJson(text)) !== null;
+    const json = asRecord(parseJson(text));
+    return json !== null && (validate?.(json) ?? true);
   } catch {
     return false;
   }

@@ -12,7 +12,11 @@ export async function inspectPypi(specName: string, deps: Deps): Promise<CheckPa
   const endpoint = `https://pypi.org/pypi/${encodeURIComponent(name)}/json`;
   let response;
   try {
-    response = await fetchCachedJson(endpoint, deps, { headers: { accept: "application/json" }, maxBytes: 5_000_000 });
+    response = await fetchCachedJson(endpoint, deps, {
+      headers: { accept: "application/json" },
+      maxBytes: 5_000_000,
+      validate: (json) => asRecord(json.info) !== null,
+    });
   } catch (err) {
     throw new CheckError(`PyPI request failed for ${name}: ${err instanceof Error ? err.message : String(err)}`, 4, "upstream");
   }

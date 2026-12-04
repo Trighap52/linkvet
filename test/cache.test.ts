@@ -4,6 +4,7 @@ import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { inspectPypi } from "../src/checks/pypi.js";
 import { fetchCachedJson } from "../src/http.js";
 import { jsonResponse, NOW, testDeps, textResponse } from "./helpers.js";
 
@@ -47,6 +48,22 @@ describe("lookup cache", () => {
     expect(first.text).not.toBe(full.text);
     expect((await fetchCachedJson(endpoint, deps, abbreviated)).text).toBe(first.text);
     expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("ignores old PyPI cache entries with invalid metadata and retries invalid responses", async () => {
+    const endpoint = "https://pypi.org/pypi/example/json";
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(async () => jsonResponse({}))
+      .mockImplementationOnce(async () => jsonResponse({ info: [] }))
+      .mockImplementation(async () => jsonResponse({ info: { version: "1.0.0" } }));
+    const deps = testDeps({ env: { LINKVET_CACHE_DIR: dir }, fetch });
+
+    // Simulate an entry from before PyPI-specific validation.
+    await fetchCachedJson(endpoint, deps, { ...options, maxBytes: 5_000_000 });
+    await expect(inspectPypi("example", deps)).rejects.toThrow("unexpected payload");
+    const report = await inspectPypi("example", deps);
+    expect(await inspectPypi("example", deps)).toEqual(report);
+    expect(fetch).toHaveBeenCalledTimes(3);
   });
 
   it("retries unsuccessful and malformed responses and replaces a corrupt entry", async () => {
