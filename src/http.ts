@@ -1,5 +1,11 @@
+import { createHash, randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { isAbsolute, join } from "node:path";
+
+import { envVar, PRODUCT_NAME } from "./brand.js";
 import type { Deps } from "./deps.js";
-import { bytesToText, USER_AGENT } from "./text.js";
+import { asRecord, bytesToText, USER_AGENT } from "./text.js";
 
 export interface LimitedResponse {
   status: number;
@@ -10,6 +16,65 @@ export interface LimitedResponse {
 }
 
 const MAX_BODY = 200_000;
+
+const LOOKUP_TTL_MS = 4 * 60 * 60 * 1000;
+
+type LookupOptions = {
+  headers: { accept: string };
+  maxBytes?: number;
+  redirect?: RequestInit["redirect"];
+};
+
+// Only public RDAP and registry GETs opt into the disk cache.
+export async function fetchCachedJson(
+  url: string,
+  deps: Deps,
+  options: LookupOptions,
+): Promise<Pick<LimitedResponse, "status" | "text">> {
+  const cacheOverride = deps.env[envVar("CACHE_DIR")];
+  if (cacheOverride === "") return fetchLimited(url, deps, options);
+  const xdg = deps.env.XDG_CACHE_HOME;
+  const dir = cacheOverride ?? join(xdg && isAbsolute(xdg) ? xdg : join(homedir(), ".cache"), PRODUCT_NAME);
+  const maxBytes = options.maxBytes ?? MAX_BODY;
+  const key = createHash("sha256")
+    .update(JSON.stringify([url, options.headers.accept, maxBytes, options.redirect ?? "manual"]))
+    .digest("hex");
+  const path = join(dir, `${key}.json`);
+  try {
+    const entry = asRecord(parseJson(await readFile(path, "utf8")));
+    const age = typeof entry?.savedAt === "number" ? deps.now().getTime() - entry.savedAt : NaN;
+    if (age >= 0 && age < LOOKUP_TTL_MS && typeof entry?.text === "string" && isJsonObject(entry.text)) {
+      return { status: 200, text: entry.text };
+    }
+  } catch {
+    // Missing, unreadable, or corrupt entries fall back to the network.
+  }
+
+  const response = await fetchLimited(url, deps, options);
+  if (response.status === 200 && response.bytes.byteLength < maxBytes && isJsonObject(response.text)) {
+    const temp = `${path}.${randomUUID()}.tmp`;
+    try {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+      await writeFile(temp, JSON.stringify({ savedAt: deps.now().getTime(), text: response.text }), {
+        mode: 0o600,
+        flag: "wx",
+      });
+      // Publish the whole response at once, even when multiple runs share the cache.
+      await rename(temp, path);
+    } catch {
+      await rm(temp, { force: true }).catch(() => undefined);
+    }
+  }
+  return response;
+}
+
+function isJsonObject(text: string): boolean {
+  try {
+    return asRecord(parseJson(text)) !== null;
+  } catch {
+    return false;
+  }
+}
 
 export async function fetchLimited(
   url: string,
